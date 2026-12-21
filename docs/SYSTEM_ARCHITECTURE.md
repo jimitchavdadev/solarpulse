@@ -1,23 +1,15 @@
 # System Architecture — SolarPulse: Renewable Energy Monitoring (EN03)
 
-**Verification Status:** `IMPLEMENTED AND VERIFIED`
+**Verification Status:** `REMEDIATED AND VERIFIED`
 
-## 1. Architectural Style
-SolarPulse: Renewable Energy Monitoring follows a decoupled client-server architecture with a dedicated API backend, persistent datastore(s), and an interactive frontend client.
-
-## 2. High-Level Architecture Diagram
 ```mermaid
 flowchart LR
-    User["User / Operator"] --> UI["Frontend Client (@vitejs/plugin-vue, jsdom, typescript)"]
-    UI -->|HTTP / JSON| API["Backend Service (PyJWT, asyncpg, email-validator)"]
-    API --> DB["Data Store (timescale/timescaledb-ha:pg16)"]
+    User["Operator / Viewer"] --> UI["Vue 3 + TypeScript SPA (Vite / Nginx)"]
+    UI -->|"/api/v1/* (Proxy)"| API["FastAPI Service (async SQLAlchemy + scikit-learn)"]
+    API --> DB["PostgreSQL / TimescaleDB or SQLite"]
+    API -->|"/metrics"| Prom["Prometheus Scrape"]
 ```
 
-## 3. Component Responsibilities
-- **Frontend:** Located in `frontend/src/App.vue, frontend/src/App.vue.js`, handles user workflows, forms, and live API state rendering.
-- **Backend API:** Exposes REST/HTTP endpoints (4 detected) and executes domain logic.
-- **Database & Infrastructure:** Provisioned via `docker-compose.yml` (timescale/timescaledb-ha:pg16).
-
-## 4. Error Handling & Recovery
-- Input validation errors return HTTP `400` / `422` JSON responses.
-- Database schema initialization is idempotent on startup or migration execution.
+- **Frontend:** Relative `/api/v1/*` calls proxied by Vite (`3103` -> `8103`) in dev and Nginx (`80` -> `api:8103`) in Docker, with optional `VITE_API_BASE_URL`.
+- **Backend:** Modular FastAPI routers (`auth`, `monitoring`, `operations`, `metrics`), Pydantic v2 validation, Argon2 + HS256 JWT RBAC, and `scikit-learn` linear regression.
+- **Database:** SQLAlchemy Async ORM aligned with `infra/db/init.sql` (including `users`, `plants`, `inverters`, `inverter_telemetry` hypertable, and `maintenance_tickets`).
