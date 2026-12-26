@@ -284,3 +284,7 @@ Containerized deployment is defined in `docker-compose.yml` (`timescale/timescal
 1. Branch from `dev`.
 2. Keep all source files `<= 200` lines (`make lint-lines`).
 3. Verify `pytest`, `vitest`, `vue-tsc`, `vite build`, and Playwright E2E pass before opening a PR.
+
+## License
+
+Copyright 2026 Jimit Chavda. Licensed under the [Apache License, Version 2.0](LICENSE).
