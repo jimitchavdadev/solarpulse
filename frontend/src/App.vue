@@ -1,113 +1,197 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onMounted, ref, watch } from "vue";
+import AppHeader from "./components/AppHeader.vue";
+import InverterGrid from "./components/InverterGrid.vue";
+import LoginModal from "./components/LoginModal.vue";
+import PlantSummary from "./components/PlantSummary.vue";
+import TelemetryForm from "./components/TelemetryForm.vue";
+import TelemetryHistory from "./components/TelemetryHistory.vue";
+import TicketPanel from "./components/TicketPanel.vue";
+import {
+  ApiError,
+  fetchInverterTelemetry,
+  fetchMe,
+  fetchOverview,
+  ingestTelemetry,
+  login,
+  updateTicket,
+} from "./services/api";
+import type {
+  AuthUser,
+  DegradationTrend,
+  InverterHistory,
+  InverterRow,
+  PlantSummaryData,
+  TelemetryPayload,
+  TicketRow,
+} from "./types/solar";
 
-interface InverterRow {
-  serial_number: string;
-  model: string;
-  rated_kw: number;
-  ac_power_kw: number;
-  performance_ratio: number;
-  efficiency_pct: number;
-  fault_code: string;
-}
+const TOKEN_KEY = "solarpulse_token";
 
+const plant = ref<PlantSummaryData | null>(null);
 const inverters = ref<InverterRow[]>([]);
-const tickets = ref<Array<{ id: number; title: string; severity: string; status: string }>>([]);
-const token = ref("");
+const tickets = ref<TicketRow[]>([]);
+const degradation = ref<DegradationTrend>({ slope_per_interval: 0, status: "insufficient_data", sample_count: 0 });
+const selectedSerial = ref("INV-MJ-01");
+const history = ref<InverterHistory | null>(null);
+const historyLoading = ref(false);
+
+const token = ref(localStorage.getItem(TOKEN_KEY) || "");
+const user = ref<AuthUser | null>(null);
+const loginOpen = ref(false);
+const loginLoading = ref(false);
+const loginError = ref("");
+
+const statusFilter = ref("");
+const severityFilter = ref("");
+const submitting = ref(false);
+const updatingTicketId = ref<number | null>(null);
 const statusMsg = ref("");
+const errorMsg = ref("");
 
 async function loadOverview() {
-  const res = await fetch("http://localhost:8103/api/v1/overview");
-  if (res.ok) {
-    const data = await res.json();
+  errorMsg.value = "";
+  try {
+    const data = await fetchOverview(statusFilter.value || undefined, severityFilter.value || undefined);
+    plant.value = data.plant;
     inverters.value = data.inverters;
     tickets.value = data.tickets;
+    degradation.value = data.degradation;
+    if (data.inverters.length && !data.inverters.some((i) => i.serial_number === selectedSerial.value)) {
+      selectedSerial.value = data.inverters[0].serial_number;
+    }
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : "Failed to load solar overview";
   }
 }
 
-async function signIn() {
-  const res = await fetch("http://localhost:8103/api/v1/auth/login", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email: "engineer@solarpulse.io", password: "SolarPass123!" }),
-  });
-  if (res.ok) {
-    const d = await res.json();
-    token.value = d.access_token;
-    statusMsg.value = `Signed in as ${d.full_name}`;
+async function loadHistory(serial: string) {
+  if (!serial) return;
+  historyLoading.value = true;
+  try {
+    history.value = await fetchInverterTelemetry(serial, 24);
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : "Failed to load inverter telemetry";
+  } finally {
+    historyLoading.value = false;
   }
 }
 
-async function simulateFault() {
+async function restoreSession() {
   if (!token.value) return;
-  const res = await fetch("http://localhost:8103/api/v1/telemetry", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token.value}` },
-    body: JSON.stringify({
-      serial_number: "INV-MJ-01",
-      irradiance_wm2: 880,
-      dc_power_kw: 1450,
-      ac_power_kw: 0,
-      module_temp_c: 54,
-    }),
-  });
-  if (res.ok) {
-    statusMsg.value = "Telemetry ingested & fault ticket evaluated";
-    await loadOverview();
+  try {
+    user.value = await fetchMe(token.value);
+  } catch {
+    token.value = "";
+    user.value = null;
+    localStorage.removeItem(TOKEN_KEY);
   }
 }
 
-onMounted(loadOverview);
+async function handleLogin(email: string, password: string) {
+  loginLoading.value = true;
+  loginError.value = "";
+  try {
+    const res = await login(email, password);
+    token.value = res.access_token;
+    user.value = { email: res.email, full_name: res.full_name, role: res.role };
+    localStorage.setItem(TOKEN_KEY, res.access_token);
+    loginOpen.value = false;
+    statusMsg.value = `Signed in as ${res.full_name} (${res.role})`;
+  } catch (err) {
+    loginError.value = err instanceof Error ? err.message : "Sign in failed";
+  } finally {
+    loginLoading.value = false;
+  }
+}
+
+function handleLogout() {
+  token.value = "";
+  user.value = null;
+  localStorage.removeItem(TOKEN_KEY);
+  statusMsg.value = "Signed out";
+}
+
+function handleAuthExpiry(err: unknown): boolean {
+  if (err instanceof ApiError && err.status === 401) {
+    handleLogout();
+    errorMsg.value = "Session expired. Please sign in again.";
+    return true;
+  }
+  return false;
+}
+
+async function handleIngest(payload: TelemetryPayload) {
+  if (!token.value) return;
+  submitting.value = true;
+  errorMsg.value = "";
+  try {
+    const res = await ingestTelemetry(token.value, payload);
+    statusMsg.value = `${res.serial_number}: PR=${res.performance_ratio}, Eff=${res.efficiency_pct}%, Fault=${res.fault_code}`;
+    selectedSerial.value = res.serial_number;
+    await Promise.all([loadOverview(), loadHistory(res.serial_number)]);
+  } catch (err) {
+    if (!handleAuthExpiry(err)) {
+      errorMsg.value = err instanceof Error ? err.message : "Telemetry ingestion failed";
+    }
+  } finally {
+    submitting.value = false;
+  }
+}
+
+async function handleTicketTransition(ticketId: number, nextStatus: "open" | "acknowledged" | "resolved") {
+  if (!token.value) return;
+  updatingTicketId.value = ticketId;
+  errorMsg.value = "";
+  try {
+    const updated = await updateTicket(token.value, ticketId, nextStatus);
+    statusMsg.value = `Ticket #${updated.id} updated to ${updated.status}`;
+    await loadOverview();
+  } catch (err) {
+    if (!handleAuthExpiry(err)) {
+      errorMsg.value = err instanceof Error ? err.message : "Failed to update ticket";
+    }
+  } finally {
+    updatingTicketId.value = null;
+  }
+}
+
+watch([statusFilter, severityFilter], loadOverview);
+watch(selectedSerial, (serial) => loadHistory(serial));
+
+onMounted(async () => {
+  await Promise.all([restoreSession(), loadOverview()]);
+  await loadHistory(selectedSerial.value);
+});
 </script>
 
 <template>
   <div class="shell">
-    <header class="hdr">
-      <div>
-        <strong>SolarPulse</strong>
-        <div class="sub">Renewable Energy Monitoring & Inverter Health</div>
-      </div>
-      <div>
-        <button v-if="!token" class="btn primary" @click="signIn">Engineer Sign In</button>
-        <button v-else class="btn primary" @click="simulateFault">Test Inverter Fault</button>
-      </div>
-    </header>
+    <a href="#main-content" class="skip-link">Skip to main content</a>
+    <AppHeader :user="user" :plant-code="plant?.code" @open-login="loginOpen = true" @logout="handleLogout" @refresh="loadOverview" />
 
-    <main class="container">
-      <p v-if="statusMsg" class="msg">{{ statusMsg }}</p>
-      <section class="grid">
-        <article v-for="inv in inverters" :key="inv.serial_number" class="card">
-          <div class="sub">{{ inv.serial_number }} · {{ inv.model }}</div>
-          <div class="kpi">{{ inv.ac_power_kw }} kW</div>
-          <div>PR: <strong>{{ inv.performance_ratio }}</strong> · Eff: {{ inv.efficiency_pct }}%</div>
-          <div class="badge" :class="inv.fault_code === 'NONE' ? 'ok' : 'err'">{{ inv.fault_code }}</div>
-        </article>
-      </section>
+    <main id="main-content" class="container">
+      <div v-if="statusMsg" class="banner" role="status" aria-live="polite">{{ statusMsg }}</div>
+      <div v-if="errorMsg" class="banner error" role="alert">{{ errorMsg }}</div>
 
-      <section class="card" style="margin-top: 1rem;">
-        <h2>Maintenance Tickets ({{ tickets.length }})</h2>
-        <ul>
-          <li v-for="t in tickets" :key="t.id">
-            <strong>{{ t.title }}</strong> — {{ t.severity }} ({{ t.status }})
-          </li>
-        </ul>
-      </section>
+      <PlantSummary :plant="plant" :inverters="inverters" :tickets="tickets" :degradation="degradation" />
+      <InverterGrid :inverters="inverters" :selected-serial="selectedSerial" @select="selectedSerial = $event" />
+
+      <div class="two-col">
+        <TelemetryHistory :history="history" :loading="historyLoading" />
+        <TelemetryForm :inverters="inverters" :user="user" :submitting="submitting" @submit="handleIngest" />
+      </div>
+
+      <TicketPanel
+        v-model:status-filter="statusFilter"
+        v-model:severity-filter="severityFilter"
+        :tickets="tickets"
+        :user="user"
+        :updating-id="updatingTicketId"
+        @transition="handleTicketTransition"
+      />
     </main>
+
+    <LoginModal :open="loginOpen" :loading="loginLoading" :error-msg="loginError" @close="loginOpen = false" @submit="handleLogin" />
   </div>
 </template>
-
-<style scoped>
-.shell { min-height: 100vh; background: #0f1410; color: #eef5ec; font-family: system-ui, sans-serif; }
-.hdr { display: flex; justify-content: space-between; align-items: center; padding: 1rem 1.5rem; background: #161f18; border-bottom: 1px solid #28382b; }
-.sub { font-size: 0.82rem; color: #9db39f; }
-.container { max-width: 1200px; margin: 0 auto; padding: 1.25rem; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
-.card { background: #161f18; border: 1px solid #28382b; border-radius: 10px; padding: 1rem; }
-.kpi { font-size: 1.75rem; font-weight: 800; color: #facc15; margin: 0.25rem 0; }
-.btn { padding: 0.45rem 0.9rem; border-radius: 8px; border: none; cursor: pointer; font-weight: 700; }
-.primary { background: #facc15; color: #1a1804; }
-.badge { display: inline-block; margin-top: 0.5rem; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.75rem; }
-.ok { background: #14532d; }
-.err { background: #7f1d1d; }
-.msg { color: #facc15; }
-</style>

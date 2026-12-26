@@ -1,0 +1,17 @@
+# Feature Verification Matrix — SolarPulse
+
+**Verified On:** `audit/remediation` (live FastAPI `8103` + Vite `3103` + PostgreSQL 18.7 `solarpulse_audit` + Pytest/Vitest)
+
+| Feature / Claim | Docs / Spec Source | Baseline Reality | Remediated Implementation & Evidence | Status |
+|---|---|---|---|---|
+| Plant & Inverter Overview (`GET /api/v1/overview`) | `API.md`, `README.md` | Partial (no plant metadata, no inverter status/history) | Returns plant metadata, inverters with live KPIs & per-inverter slope, chronological fleet degradation, filtered tickets (`test_solarpulse.py`, Playwright E2E) | VERIFIED |
+| IEC 61724 PR & Efficiency (`analytics.py`) | `SYSTEM_DESIGN.md` | Implemented (`eff` uncapped above 100%) | Capped efficiency `[0, 100]`%, PR `[0, 1.15]` with irradiance `> 10` W/m² threshold (`test_analytics_pr_efficiency_fault_and_degradation`, `pr.test.ts`) | VERIFIED |
+| Fault Detection (`INVERTER_TRIP`, `THERMAL_DERATING`, `LOW_PR_SOILING`) | `SYSTEM_DESIGN.md` | Implemented, but never updated `inverter.status` | Updates `inverter.status` (`fault`/`derated`/`online`) and severity (`critical`/`high`/`medium`) (`test_fault_dedup_ticket_lifecycle_and_filters`) | VERIFIED |
+| `scikit-learn` Degradation Trend | `README.md`, `SYSTEM_DESIGN.md` | Broken in `overview` (used cross-sectional snapshot of 2 inverters -> always `insufficient_data`) | Chronological hourly/reading daytime PR regression per inverter and fleet-wide (`test_health_overview_and_telemetry_history`, E2E `01-desktop-initial.png`) | VERIFIED |
+| JWT Auth + RBAC (`POST /auth/login`, `GET /auth/me`) | `API.md`, `SECURITY_AND_RELIABILITY.md` | Login worked, no `/me`, no role enforcement, token lost on reload | Argon2 + HS256 JWT with `type`/`iat`/`exp`, DB user lookup, `engineer`/`viewer` RBAC (`403` for viewer), `localStorage` persistence verified across browser reload | VERIFIED |
+| Telemetry Ingestion & Ticket Deduplication (`POST /api/v1/telemetry`) | `SYSTEM_DESIGN.md` | Created duplicate tickets on repeated fault payloads | Deduplicates open/acknowledged tickets per `(inverter_id, title)` and updates notes/timestamp (`test_fault_dedup_ticket_lifecycle_and_filters`) | VERIFIED |
+| Inverter Telemetry History (`GET /api/v1/inverters/{serial}/telemetry`) | Audit Phase 3/5 | Missing | Chronological history (`limit` 1..200) rendered in SVG sparkline + table (`TelemetryHistory.vue`, E2E step 2) | VERIFIED |
+| Ticket Lifecycle & Filtering (`PATCH /api/v1/tickets/{id}`) | Audit Phase 3/5 | Missing | `open` -> `acknowledged` -> `resolved` -> `open` transitions + `ticket_status` & `severity` query filters (`TicketPanel.vue`, E2E step 6) | VERIFIED |
+| Prometheus Metrics (`GET /metrics`) | `requirements.txt` (`prometheus-client`) | Dependency installed, endpoint absent | Exposes `solarpulse_telemetry_ingested_total` & `solarpulse_faults_detected_total` (`test_fault_dedup_ticket_lifecycle_and_filters`) | VERIFIED |
+| Docker & Nginx API Proxy | `DEPLOYMENT.md`, `docker-compose.yml` | Hardcoded `localhost:8103` in frontend, no Nginx `/api/` proxy | Relative `/api/v1/*` requests, Vite dev proxy (`vite.config.ts`), and `frontend/nginx.conf` (`proxy_pass http://api:8103`) | VERIFIED (static config; Docker daemon not run) |
+| TimescaleDB Hypertable DDL (`infra/db/init.sql`) | `DATABASE.md` | Missing `users` and `maintenance_tickets` tables | Added `users`, `maintenance_tickets`, `CHECK` constraints, and indexes matching `models.py` | VERIFIED (static SQL; TimescaleDB extension not installed on host PG 18.7) |
